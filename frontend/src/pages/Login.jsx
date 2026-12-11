@@ -71,7 +71,13 @@ export default function Login() {
         </label>
         {forgot && signin && <p className="hint">Passwords are stored only on your server. Ask the admin to create a new account for you, or run <code>python -m app.seed</code> for the demo account.</p>}
         <ErrorNote error={error} />
-        <button className="btn btn-primary btn-lg" disabled={busy}>{busy ? 'Please wait…' : signin ? 'Sign in' : 'Create account'}</button>
+        <button id="login-submit" className="btn btn-primary btn-lg" disabled={busy}>{busy ? 'Please wait…' : signin ? 'Sign in' : 'Create account'}</button>
+        {signin && (
+          <button type="button" className="btn btn-soft btn-lg" disabled={busy}
+            onClick={() => { setForm({ ...form, email: 'demo@airunner.dev', password: 'demo1234' }); setTimeout(() => document.getElementById('login-submit')?.click(), 0) }}>
+            Try the demo account
+          </button>
+        )}
         <p className="switch muted">
           {signin ? 'New here? ' : 'Already have an account? '}
           <a href="#" onClick={(e) => { e.preventDefault(); setMode(signin ? 'register' : 'signin'); setError('') }}>

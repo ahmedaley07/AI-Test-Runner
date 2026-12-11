@@ -71,12 +71,16 @@ export default function RunSettings() {
           </section>
           <section className="card section">
             <h3>Browsers</h3>
-            <p className="muted">The robot repeats every test in each one.</p>
+            <p className="muted">The robot repeats every test in each one.{preview?.cloud_browser ? ' The cloud browser runs Chrome (Edge uses the same engine); Firefox and Safari need the laptop worker.' : ''}</p>
             <div className="chips">
-              {BROWSERS.map((b) => (
-                <button key={b.key} className={`chip${settings.browsers.includes(b.key) ? ' on' : ''}`}
-                  onClick={() => update({ browsers: toggle(settings.browsers, b.key) })}>{b.label}</button>
-              ))}
+              {BROWSERS.map((b) => {
+                const off = preview?.cloud_browser && !['chrome', 'edge'].includes(b.key)
+                return (
+                  <button key={b.key} disabled={off} title={off ? 'The cloud browser is Chromium only' : ''}
+                    className={`chip${settings.browsers.includes(b.key) && !off ? ' on' : ''}${off ? ' off' : ''}`}
+                    onClick={() => update({ browsers: toggle(settings.browsers, b.key) })}>{b.label}</button>
+                )
+              })}
             </div>
           </section>
           <section className="card section">
@@ -107,7 +111,8 @@ export default function RunSettings() {
           <div className="sum-rows">
             <div><span>Estimated time</span><b>{preview ? estText : '–'}</b></div>
             <div><span>Site</span><b>{project ? host(project.url) : '–'}</b></div>
-            <div><span>Step reader</span><b>{preview ? (preview.ai_enabled ? 'Claude AI' : 'Built-in rules') : '–'}</b></div>
+            <div><span>Step reader</span><b title={preview?.ai_provider}>{preview ? (preview.ai_enabled ? (preview.ai_provider || 'AI').replace(/\s*\(.*\)/, ' AI') : 'Built-in rules') : '–'}</b></div>
+            {preview?.run_mode === 'cloud' && <div><span>Browser</span><b>Cloud Chrome</b></div>}
             {preview?.run_mode === 'worker' && (
               <div><span>Test worker</span><b className={preview.worker_online ? 'ok-text' : 'warn-text'}>{preview.worker_online ? `Online · ${preview.worker_name}` : 'Offline'}</b></div>
             )}
@@ -117,7 +122,7 @@ export default function RunSettings() {
             <PlayFill /> {busy ? 'Starting…' : 'Start Run'}
           </button>
           {preview?.run_mode === 'worker' && !preview.worker_online && <p className="sum-note">Start the worker on your laptop (<code>python -m app.worker</code>). You can press Start Run now; the run waits for it.</p>}
-          {preview && !preview.ai_enabled && <p className="sum-note">Add ANTHROPIC_API_KEY {preview.run_mode === 'worker' ? "to the worker's" : 'to the server'} backend/.env to let Claude read any step.</p>}
+          {preview && !preview.ai_enabled && <p className="sum-note">Add OPENROUTER_API_KEY (free) or ANTHROPIC_API_KEY {preview.run_mode === 'worker' ? "to the worker's backend/.env" : 'on the server'} to let AI read any step.</p>}
         </aside>
       </div>
     </div>

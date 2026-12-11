@@ -48,8 +48,16 @@ function ResultDetail({ r, onClose, onChanged }) {
       )}
       {r.details?.actions && (
         <details className="detail-block">
-          <summary>What the robot did ({r.details.interpreter === 'claude' ? 'steps read by Claude' : 'steps read by built-in rules'}, judged by {r.details.judge === 'claude' ? 'Claude' : 'rules'})</summary>
+          <summary>What the robot did ({['claude', 'ai'].includes(r.details.interpreter) ? `steps read by ${r.details.model || 'AI'}` : 'steps read by built-in rules'}, judged by {r.details.judge === 'checks' ? 'AI checks' : r.details.judge === 'claude' ? 'AI' : 'rules'})</summary>
           <ol>{r.details.actions.map((a, i) => <li key={i}><code>{a.action}</code> {a.description || a.target || a.selector || a.url || ''}{a.value ? <> = <code>{a.value}</code></> : null}</li>)}</ol>
+        </details>
+      )}
+      {r.details?.check_results?.length > 0 && (
+        <details className="detail-block" open={r.status !== 'Pass'}>
+          <summary>Checks ({r.details.check_results.filter((c) => c.ok).length} of {r.details.check_results.length} passed)</summary>
+          <ul className="check-list">{r.details.check_results.map((c, i) => (
+            <li key={i} className={c.ok ? 'ok' : 'bad'}>{c.ok ? '✓' : '✗'} {c.description}{c.detail ? <span> — {c.detail}</span> : null}</li>
+          ))}</ul>
         </details>
       )}
       {Object.keys(obs).length > 0 && (

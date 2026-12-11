@@ -24,10 +24,20 @@ def _db_url(url: str) -> str:
 
 DATABASE_URL = _db_url(os.getenv("DATABASE_URL", f"sqlite:///{DATA_DIR / 'app.db'}"))
 
+# Cloud browser (Browserless). With a token, tests run in a hosted Chrome, so nothing
+# has to be installed on the tester's computer.
+BROWSERLESS_TOKEN = os.getenv("BROWSERLESS_TOKEN", "").strip()
+BROWSERLESS_REGION = os.getenv("BROWSERLESS_REGION", "sfo")           # sfo | lon | ams
+BROWSER_WS_ENDPOINT = os.getenv("BROWSER_WS_ENDPOINT", "").strip() or (
+    f"wss://production-{BROWSERLESS_REGION}.browserless.io?token={BROWSERLESS_TOKEN}&timeout=120000"
+    if BROWSERLESS_TOKEN else "")
+
 # local  = the API server runs tests itself in a background thread (one machine)
-# worker = the API only queues runs; `python -m app.worker` (e.g. on your laptop) runs them.
-#          Used on Vercel, where serverless functions cannot run a browser.
-RUN_MODE = os.getenv("RUN_MODE", "worker" if IS_VERCEL else "local")
+# worker = the API only queues runs; `python -m app.worker` (e.g. on a laptop) runs them
+# cloud  = serverless: the open Live Run page asks the API to run one test at a time, and
+#          each test drives the cloud browser (BROWSER_WS_ENDPOINT). Used on Vercel.
+RUN_MODE = os.getenv("RUN_MODE") or ("cloud" if IS_VERCEL and BROWSER_WS_ENDPOINT
+                                     else "worker" if IS_VERCEL else "local")
 SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-change-me-in-production-32b")
 TOKEN_HOURS = int(os.getenv("TOKEN_HOURS", "72"))
 
@@ -35,6 +45,11 @@ TOKEN_HOURS = int(os.getenv("TOKEN_HOURS", "72"))
 # interpreter and judge are used, so the app still works offline.
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
 CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
+# OpenRouter (OpenAI-compatible; has free models). Used when ANTHROPIC_API_KEY is empty.
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_MODELS = [m.strip() for m in os.getenv(
+    "OPENROUTER_MODELS",
+    "nvidia/nemotron-3.5-super-vl:free,nvidia/nemotron-3-ultra-550b-a55b:free,openrouter/free").split(",") if m.strip()]
 
 # Browser robot
 HEADLESS = os.getenv("HEADLESS", "1") != "0"

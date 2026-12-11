@@ -33,7 +33,7 @@ _running = True
 
 def _beat(busy=None):
     storage.set_value("worker", {"at": now().isoformat(), "host": platform.node() or "worker",
-                                 "ai_enabled": ai.enabled(), "busy": busy, "pid": os.getpid()})
+                                 "ai_enabled": ai.enabled(), "ai_provider": ai.provider(), "busy": busy, "pid": os.getpid()})
 
 
 def _reap_stale():

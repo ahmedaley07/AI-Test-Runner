@@ -11,7 +11,7 @@ except ImportError:   # pragma: no cover
     PWError = RuntimeError
     async_playwright = None
 
-from ..config import ACTION_TIMEOUT_MS, CHROME_EXECUTABLE, HEADLESS
+from ..config import ACTION_TIMEOUT_MS, BROWSER_WS_ENDPOINT, CHROME_EXECUTABLE, HEADLESS, RUN_MODE
 
 # UI key -> (Playwright engine, channel)
 BROWSERS = {
@@ -96,20 +96,28 @@ class BrowserUnavailable(Exception):
     pass
 
 
+CLOUD = RUN_MODE == "cloud" or bool(BROWSER_WS_ENDPOINT and RUN_MODE != "local")
+CLOUD_BROWSERS = {"chrome", "edge"}   # the cloud browser is Chromium
+
+
 class BrowserPool:
-    """Starts each browser engine once per run and hands out fresh contexts."""
+    """Starts each browser engine once per run and hands out fresh contexts.
+
+    In cloud mode every test case gets its own short session on the hosted Chrome
+    (free cloud plans limit a session to about 2 minutes)."""
 
     def __init__(self):
         self.pw = None
         self.browsers: dict[str, object] = {}
         self.notes: dict[str, str] = {}
+        self._cloud = []
 
     async def __aenter__(self):
         self.pw = await async_playwright().start()
         return self
 
     async def __aexit__(self, *exc):
-        for b in self.browsers.values():
+        for b in list(self.browsers.values()) + self._cloud:
             try:
                 await b.close()
             except Exception:
@@ -138,12 +146,30 @@ class BrowserPool:
                 f"Run: playwright install {engine}") from e
 
     async def new_page(self, key: str, width: int, height: int, mobile: bool = False):
-        if key not in self.browsers:
-            self.browsers[key] = await self._launch(key)
         opts = {"viewport": {"width": width, "height": height}, "ignore_https_errors": True}
         if mobile and BROWSERS[key][0] != "firefox":
             opts.update(is_mobile=True, has_touch=True)
-        ctx = await self.browsers[key].new_context(**opts)
+        if CLOUD:
+            if key not in CLOUD_BROWSERS:
+                raise BrowserUnavailable(f"The cloud browser is Chrome only, so {BROWSER_LABELS.get(key, key)} "
+                                         "was skipped. Run the worker on a computer to test other browsers.")
+            if not BROWSER_WS_ENDPOINT:
+                raise BrowserUnavailable("No cloud browser configured (BROWSERLESS_TOKEN).")
+            try:
+                browser = await self.pw.chromium.connect_over_cdp(BROWSER_WS_ENDPOINT, timeout=30000)
+            except PWError as e:
+                msg = str(e).split("\n")[0][:200]
+                if "401" in msg or "403" in msg or "429" in msg:
+                    msg += " (check the Browserless token and the free plan's monthly units)"
+                raise BrowserUnavailable(f"Could not connect to the cloud browser: {msg}") from e
+            self._cloud.append(browser)
+            if key == "edge":
+                self.notes[key] = "Ran on the cloud Chromium engine (same engine as Edge)."
+            ctx = await browser.new_context(**opts)
+        else:
+            if key not in self.browsers:
+                self.browsers[key] = await self._launch(key)
+            ctx = await self.browsers[key].new_context(**opts)
         ctx.set_default_timeout(ACTION_TIMEOUT_MS)
         return ctx, await ctx.new_page()
 
@@ -433,6 +459,7 @@ class Executor:
         except PWError:
             text = ""
         o["page_text"] = text[:1500]
+        o["page_text_full"] = text[:20000]
         leaks = ERROR_LEAK_RE.findall(text or "")
         o["error_leaks"] = sorted(set(leaks))[:5]
         try:
@@ -442,3 +469,87 @@ class Executor:
             pass
         o["steps_done"] = len(self.done)
         return o
+
+
+# ---------------------------------------------------------------- checks
+def _num(text: str):
+    m = re.search(r"-?\d[\d,]*(?:\.\d+)?", text or "")
+    return float(m.group(0).replace(",", "")) if m else None
+
+
+async def evaluate_checks(page, checks: list[dict], obs: dict) -> list[dict]:
+    """Run the plan's checks on the final page. Returns [{description, ok, detail}]."""
+    out = []
+    text = (obs.get("page_text_full") or obs.get("page_text") or "").lower()
+    url = (obs.get("final_url") or page.url or "").lower()
+    for c in checks[:15]:
+        kind = c.get("check")
+        desc = c.get("description") or kind
+        ok, detail = False, ""
+        try:
+            if kind == "url_contains":
+                v = str(c.get("value", "")).lower()
+                ok, detail = v in url, f"URL is {obs.get('final_url')}"
+            elif kind == "url_not_contains":
+                v = str(c.get("value", "")).lower()
+                ok, detail = v not in url, f"URL is {obs.get('final_url')}"
+            elif kind == "text_visible":
+                t = str(c.get("text", ""))
+                ok, detail = t.lower() in text, f'"{t}" is not on the page'
+            elif kind == "text_absent":
+                t = str(c.get("text", ""))
+                ok, detail = t.lower() not in text, f'"{t}" is on the page'
+            elif kind in ("element_visible", "element_absent", "element_text", "element_count", "sorted"):
+                loc = page.locator(c.get("selector") or "body")
+                n = await loc.count()
+                if kind == "element_visible":
+                    ok = n > 0 and await loc.first.is_visible()
+                    detail = f"{c.get('selector')} is not visible"
+                elif kind == "element_absent":
+                    ok = n == 0 or not await loc.first.is_visible()
+                    detail = f"{c.get('selector')} is still visible"
+                elif kind == "element_text":
+                    got = (await loc.first.inner_text()) if n else ""
+                    ok = str(c.get("text", "")).lower() in got.lower()
+                    detail = f"{c.get('selector')} shows \"{got.strip()[:60]}\"" if n else f"{c.get('selector')} not found"
+                elif kind == "element_count":
+                    lo, hi = c.get("min"), c.get("max")
+                    ok = (lo is None or n >= int(lo)) and (hi is None or n <= int(hi))
+                    detail = f"found {n} of {c.get('selector')}"
+                else:   # sorted
+                    vals = [v.strip() for v in await loc.all_inner_texts()]
+                    if c.get("numeric", True):
+                        vals = [x for x in (_num(v) for v in vals) if x is not None]
+                    else:
+                        vals = [v.lower() for v in vals]
+                    want = sorted(vals, reverse=c.get("order") == "desc")
+                    ok = len(vals) > 1 and vals == want
+                    detail = f"order on the page: {', '.join(str(v) for v in vals[:8])}"
+            elif kind == "status_in":
+                vals = [int(v) for v in c.get("values") or []]
+                st = obs.get("last_status")
+                ok, detail = st in vals, f"status was {st}"
+            elif kind == "load_time_under":
+                lt = obs.get("load_time_ms")
+                ok = lt is not None and lt < float(c.get("ms") or 3000)
+                detail = f"load time {lt} ms" if lt is not None else "load time was not measured"
+            elif kind == "fits_screen":
+                cut = obs.get("offscreen_elements") or []
+                ok = not obs.get("horizontal_overflow") and not cut
+                detail = (f"at {obs.get('viewport_width')} px the page is {obs.get('page_width')} px wide"
+                          + (f"; cut off: {', '.join(cut[:3])}" if cut else ""))
+            elif kind == "no_script_ran":
+                d = obs.get("dialogs") or []
+                ok, detail = not d, f"a script ran ({d[0] if d else ''})"
+            elif kind == "no_error_details":
+                leaks = obs.get("error_leaks") or []
+                ok, detail = not leaks, f"error details shown: {', '.join(leaks)}"
+            elif kind == "no_broken_links":
+                b = obs.get("broken_links") or []
+                ok, detail = not b, f"{len(b)} broken link(s): {', '.join(b[:3])}"
+            else:
+                ok, detail = True, f"unknown check '{kind}' skipped"
+        except Exception as e:   # bad selector etc.
+            ok, detail = False, f"check could not run: {str(e).splitlines()[0][:120]}"
+        out.append({"description": desc, "ok": bool(ok), "detail": detail if not ok else ""})
+    return out

@@ -121,10 +121,12 @@ def test_plan_uses_claude_when_enabled(monkeypatch):
     from app.engine import ai, interpreter, judge
     monkeypatch.setattr(ai, "enabled", lambda: True)
     monkeypatch.setattr(ai, "ask_json", lambda system, content, max_tokens=1500: {
-        "actions": [{"action": "click", "selector": "#login", "description": "opening login"}, {"bad": 1}]})
+        "actions": [{"action": "click", "selector": "#login", "description": "opening login"}, {"bad": 1}],
+        "checks": [{"check": "url_contains", "value": "/inventory"}, "junk"]})
     plan = interpreter.plan_case(case(steps="Log in"), SNAP_HOME, "http://x")
-    assert plan["source"] == "claude" and plan["actions"] == [
+    assert plan["source"] == "ai" and plan["actions"] == [
         {"action": "click", "selector": "#login", "description": "opening login"}]
+    assert plan["checks"] == [{"check": "url_contains", "value": "/inventory"}]
 
     monkeypatch.setattr(ai, "ask_json", lambda *a, **k: {"status": "Fail", "reason": "No error shown."})
     v = judge.judge_case(case(expected="Error message shown"), {"page_text": ""}, b"jpeg")
@@ -143,3 +145,17 @@ def test_extract_json():
     assert extract_json('Sure!\n```json\n{"a": 1}\n```') == {"a": 1}
     assert extract_json('{"status": "Pass"} trailing') == {"status": "Pass"}
     assert extract_json("no json") is None
+
+
+def test_extract_json_with_reasoning_text():
+    from app.engine.ai import extract_json
+    reply = "<think>maybe {x}</think> Here: {not json} then {\"actions\": [{\"action\": \"goto\"}]}"
+    assert extract_json(reply) == {"actions": [{"action": "goto"}]}
+
+
+def test_verdict_from_checks():
+    from app.engine.runner import verdict_from_checks
+    ok = verdict_from_checks([{"description": "error shown", "ok": True, "detail": ""}], {})
+    assert ok["status"] == "Pass"
+    bad = verdict_from_checks([{"description": "error shown", "ok": False, "detail": '"Sorry" is not on the page'}], {})
+    assert bad["status"] == "Fail" and "Sorry" in bad["reason"]

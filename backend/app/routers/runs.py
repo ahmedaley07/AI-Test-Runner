@@ -10,8 +10,9 @@ from ..config import LOAD_MAX_DURATION
 from ..engine.interpreter import is_load_case, parse_load
 from ..engine.metrics import case_statuses, compare_runs
 from .. import storage
-from ..config import RUN_MODE
-from ..engine.runner import build_jobs, finalize, start_run, stop_run, write_summary
+from ..config import BROWSER_WS_ENDPOINT, RUN_MODE
+from ..engine.browser import CLOUD
+from ..engine.runner import advance, build_jobs, finalize, serialize_jobs, start_run, stop_run, write_summary
 from ..models import now
 from ..models import Result, Run, User
 from ..report_pdf import build_pdf
@@ -36,8 +37,9 @@ def _run_out(run: Run) -> RunOut:
 
 def worker_info() -> dict:
     """Who runs the tests: this server (local) or a separate worker process (worker mode)."""
-    if RUN_MODE == "local":
-        return {"run_mode": "local", "worker_online": True, "ai_enabled": ai.enabled()}
+    if RUN_MODE in ("local", "cloud"):
+        return {"run_mode": RUN_MODE, "worker_online": True, "ai_enabled": ai.enabled(),
+                "ai_provider": ai.provider(), "cloud_browser": CLOUD}
     beat = storage.get_value("worker", {}) or {}
     online = False
     try:
@@ -46,6 +48,8 @@ def worker_info() -> dict:
     except (KeyError, ValueError, TypeError):
         pass
     return {"run_mode": "worker", "worker_online": online, "ai_enabled": bool(beat.get("ai_enabled")),
+            "ai_provider": beat.get("ai_provider") or ("AI" if beat.get("ai_enabled") else "Built-in rules"),
+            "cloud_browser": False,
             "worker_name": beat.get("host"), "worker_busy": beat.get("busy")}
 
 
@@ -76,10 +80,14 @@ def create_run(project_id: int, body: RunIn, db: Session = Depends(get_db), user
         raise HTTPException(400, "Add test cases before starting a run")
     if not build_jobs(project.cases, body.model_dump()):
         raise HTTPException(400, "No test cases match the selected test types")
+    if RUN_MODE == "cloud" and not BROWSER_WS_ENDPOINT:
+        raise HTTPException(400, "No cloud browser is configured on the server (BROWSERLESS_TOKEN)")
     busy = db.scalar(select(Run).where(Run.project_id == project_id, Run.status.in_(["queued", "running"])))
     if busy:
         raise HTTPException(409, f"Run #{busy.id} is still running for this project")
-    run = Run(project_id=project_id, settings=body.model_dump(), status="queued")
+    jobs = build_jobs(project.cases, body.model_dump())
+    run = Run(project_id=project_id, settings={**body.model_dump(), "jobs": serialize_jobs(jobs)},
+              status="queued", total_jobs=len(jobs))
     db.add(run)
     db.commit()
     start_run(run.id)
@@ -122,12 +130,25 @@ def live(run_id: int, db: Session = Depends(get_db), user: User = Depends(curren
             "load": state.get("load"), "results": recent, "error": run.error, **worker_info()}
 
 
+@router.post("/runs/{run_id}/advance")
+async def advance_run(run_id: int, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    """cloud mode: run the next test of this run (the Live Run page calls this in a loop)."""
+    _get_run(db, user, run_id)
+    if RUN_MODE != "cloud":
+        raise HTTPException(400, "Only used in cloud mode")
+    try:
+        status = await advance(run_id)
+    except Exception as e:
+        raise HTTPException(500, f"Test failed to run: {type(e).__name__}: {str(e)[:200]}")
+    return {"status": status}
+
+
 @router.post("/runs/{run_id}/stop")
 def stop(run_id: int, db: Session = Depends(get_db), user: User = Depends(current_user)):
     run = _get_run(db, user, run_id)
     if run.status not in ("queued", "running"):
         return {"ok": False, "status": run.status}
-    if run.status == "queued":   # nobody picked it up yet
+    if run.status == "queued" and RUN_MODE != "cloud":   # nobody picked it up yet
         run.status, run.finished_at = "stopped", now()
         db.commit()
     else:
@@ -139,7 +160,8 @@ def stop(run_id: int, db: Session = Depends(get_db), user: User = Depends(curren
 def rerun(run_id: int, db: Session = Depends(get_db), user: User = Depends(current_user)):
     """Regression: run the same suite again with the same settings."""
     old = _get_run(db, user, run_id)
-    return create_run(old.project_id, RunIn(**old.settings), db, user)
+    s = {k: v for k, v in (old.settings or {}).items() if k != "jobs"}
+    return create_run(old.project_id, RunIn(**s), db, user)
 
 
 @router.delete("/runs/{run_id}")

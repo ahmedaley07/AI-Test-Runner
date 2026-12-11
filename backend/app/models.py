@@ -55,6 +55,7 @@ class TestCase(Base):
     type: Mapped[str] = mapped_column(String(30), default="Functional")
     priority: Mapped[str] = mapped_column(String(10), default="Medium")
     position: Mapped[int] = mapped_column(Integer, default=0)
+    ai_plan: Mapped[dict | None] = mapped_column(JSON, nullable=True)   # cached AI actions + checks
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
 
@@ -80,6 +81,7 @@ class Run(Base):
     live: Mapped[dict] = mapped_column(JSON, default=dict)          # Live Run screen state
     stop_requested: Mapped[bool] = mapped_column(Boolean, default=False)
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    lock_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)   # cloud mode: one job at a time
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

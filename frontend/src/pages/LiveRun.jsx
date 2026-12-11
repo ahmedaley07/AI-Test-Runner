@@ -32,6 +32,35 @@ export default function LiveRun() {
   const [error, setError] = useState('')
   const [stopping, setStopping] = useState(false)
   const timer = useRef(null)
+  const driving = useRef(false)
+  const [driveError, setDriveError] = useState('')
+
+  // cloud mode: this page runs the tests by asking the server for one test at a time
+  const drive = async () => {
+    if (driving.current) return
+    driving.current = true
+    let failures = 0
+    try {
+      for (;;) {
+        let res
+        try {
+          res = await api(`/runs/${rid}/advance`, { method: 'POST' })
+          failures = 0
+          setDriveError('')
+        } catch (e) {
+          failures += 1
+          setDriveError(`${e.message} — retrying…`)
+          if (failures >= 4) { setDriveError(e.message); break }
+          await new Promise((r) => setTimeout(r, 3000))
+          continue
+        }
+        if (res.status === 'busy') { await new Promise((r) => setTimeout(r, 3000)); continue }
+        if (!ACTIVE.includes(res.status)) break
+      }
+    } finally {
+      driving.current = false
+    }
+  }
 
   useEffect(() => {
     let alive = true
@@ -41,6 +70,7 @@ export default function LiveRun() {
         if (!alive) return
         setD(data)
         session.projectId = data.project_id
+        if (data.run_mode === 'cloud' && ACTIVE.includes(data.status)) drive()
         if (ACTIVE.includes(data.status)) timer.current = setTimeout(tick, 1000)
         else timer.current = setTimeout(() => alive && nav(`/runs/${rid}/report`), 1800)
       } catch (e) {
@@ -78,7 +108,8 @@ export default function LiveRun() {
           <Link className="btn btn-primary" to={`/runs/${rid}/report`}>Open report</Link>
         )}
       </div>
-      <ErrorNote error={error || d.error} />
+      <ErrorNote error={error || driveError || d.error} />
+      {d.run_mode === 'cloud' && active && <p className="muted small keep-open">Tests run in a cloud Chrome while this page is open. Keep it open until the run finishes.</p>}
       <div className="live-layout">
         <div className="live-main">
           <div className="card browser-frame">

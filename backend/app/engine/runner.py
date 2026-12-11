@@ -9,15 +9,18 @@ import traceback
 
 import httpx
 
-from sqlalchemy import update
+from datetime import timedelta
+
+from sqlalchemy import or_, update
 
 from .. import models, storage
 from ..config import LOAD_MAX_DURATION, LOAD_MAX_USERS, RUN_MODE
 from ..db import SessionLocal
 from . import ai
-from .browser import (BROWSER_LABELS, SIZE_LABELS, SIZES, BrowserPool, BrowserUnavailable, Executor,
+from .browser import (BROWSER_LABELS, CLOUD, CLOUD_BROWSERS, SIZE_LABELS, SIZES, BrowserPool, BrowserUnavailable, Executor,
+                      evaluate_checks,
                       snapshot)
-from .interpreter import is_load_case, parse_load, plan_case, repair_plan
+from .interpreter import is_load_case, parse_load, plan_case, plan_hash, repair_plan
 from .judge import judge_case, judge_load
 from .load import run_load
 from .metrics import compute_metrics
@@ -38,6 +41,8 @@ def build_jobs(cases, settings: dict) -> list[dict]:
     if "Performance" in types:
         types.add("Load")
     browsers = [b for b in settings.get("browsers") or ["chrome"] if b in BROWSER_LABELS] or ["chrome"]
+    if CLOUD:
+        browsers = [b for b in browsers if b in CLOUD_BROWSERS] or ["chrome"]
     sizes = [s for s in settings.get("sizes") or ["desktop"] if s in SIZES] or ["desktop"]
     jobs = []
     for c in cases:
@@ -72,8 +77,10 @@ def stop_run(run_id: int) -> None:
 class LiveState(dict):
     """Live Run screen state, written to runs.live (throttled) so any server can read it."""
 
-    def __init__(self, run_id: int):
+    def __init__(self, run_id: int, initial: dict | None = None):
         super().__init__(current=None, frame=None, frame_version=0, load=None)
+        if initial:
+            self.update({k: initial.get(k) for k in ("frame", "frame_version") if initial.get(k) is not None})
         self.run_id = run_id
         self._last = 0.0
 
@@ -142,70 +149,99 @@ def finalize(db, run) -> None:
     run.metrics = m
 
 
+def serialize_jobs(jobs: list[dict]) -> list[dict]:
+    return [{"case": j["case"].id, "kind": j["kind"], "browser": j.get("browser"), "size": j.get("size")}
+            for j in jobs]
+
+
+def _jobs_for(run) -> list[dict]:
+    """The run's job list (saved at creation, so editing cases mid-run changes nothing)."""
+    cases = {c.id: c for c in run.project.cases}
+    saved = (run.settings or {}).get("jobs")
+    if saved is None:   # runs created before job lists were saved
+        return build_jobs(list(cases.values()), run.settings or {})
+    return [{**j, "case": cases[j["case"]]} for j in saved if j["case"] in cases]
+
+
+def _start(db, run, jobs):
+    if run.status != "running" or not run.started_at:
+        run.status = "running"
+        run.started_at = run.started_at or models.now()
+    run.total_jobs = len(jobs)
+    db.commit()
+
+
+def _finish(db, run, stopped: bool):
+    db.refresh(run)
+    finalize(db, run)
+    run.summary = write_summary(run.project.name, list(run.results), run.metrics)
+    run.status = "stopped" if stopped else "done"
+    run.finished_at = models.now()
+    run.live = {**(run.live or {}), "current": None}
+    db.commit()
+
+
+async def _run_job(db, run, idx: int, job: dict, pool, live, stop):
+    """Run job number idx (1-based) and save its Result. Returns None when stopped mid-way."""
+    project = run.project
+    case = job["case"]
+    live["current"] = {
+        "case_id": case.case_id, "scenario": case.scenario, "type": case.type, "kind": job["kind"],
+        "browser": BROWSER_LABELS.get(job.get("browser"), "Load engine" if job["kind"] == "load" else ""),
+        "screen": SIZE_LABELS.get(job.get("size"), ""), "step": "starting", "step_no": 0,
+        "step_total": 0, "url": project.url, "index": idx}
+    live.push(force=True)
+    if project.reset_url:
+        try:
+            async with httpx.AsyncClient(timeout=10, verify=False) as c:
+                await c.get(project.reset_url)
+        except httpx.HTTPError:
+            pass
+    t0 = time.perf_counter()
+    run_dir = f"runs/{run.id}"
+    if job["kind"] == "load":
+        outcome = await _load_job(project, case, run.settings or {}, live, stop)
+    else:
+        secrets = {"email": project.test_email, "password": project.test_password}
+        outcome = await _browser_job(pool, project, case, job, secrets, live, stop,
+                                     f"{run_dir}/live.jpg", run_dir, idx)
+    if outcome is None:
+        return None
+    res = models.Result(
+        run_id=run.id, test_case_id=case.id, case_id=case.case_id, scenario=case.scenario,
+        type=case.type, priority=case.priority,
+        browser=BROWSER_LABELS.get(job.get("browser"), "") if job["kind"] == "browser" else "Load engine",
+        screen=SIZE_LABELS.get(job.get("size"), "") if job["kind"] == "browser" else "",
+        status=outcome["status"], reason=outcome["reason"], screenshot=outcome.get("screenshot"),
+        duration_ms=round((time.perf_counter() - t0) * 1000), details=outcome.get("details", {}))
+    db.add(res)
+    run.done_jobs = idx
+    run.passed += res.status == "Pass"
+    run.failed += res.status == "Fail"
+    run.errors += res.status == "Error"
+    db.commit()
+    return res
+
+
 async def _execute(run_id: int):
+    """local / worker mode: run every job of the run in this process."""
     db = SessionLocal()
     run = db.get(models.Run, run_id)
-    project = run.project
     stop = STOP_EVENTS.setdefault(run_id, threading.Event())
     if run.stop_requested:
         stop.set()
     live = LiveState(run_id)
     watcher = asyncio.create_task(_watch_stop(run_id, stop))
-    run_dir = f"runs/{run_id}"
-    frame_path = f"{run_dir}/live.jpg"
-    settings = run.settings or {}
-    cases = list(project.cases)
-    jobs = build_jobs(cases, settings)
-    run.total_jobs = len(jobs)
-    run.status = "running"
-    run.started_at = models.now()
-    db.commit()
-    secrets = {"email": project.test_email, "password": project.test_password}
-    plans: dict[int, dict] = {}
-
+    jobs = _jobs_for(run)
+    _start(db, run, jobs)
     try:
         async with BrowserPool() as pool:
             for idx, job in enumerate(jobs, start=1):
-                if stop.is_set():
+                if idx <= run.done_jobs:
+                    continue
+                if stop.is_set() or await _run_job(db, run, idx, job, pool, live, stop) is None:
                     break
-                case = job["case"]
-                live["current"] = {
-                    "case_id": case.case_id, "scenario": case.scenario, "type": case.type, "kind": job["kind"],
-                    "browser": BROWSER_LABELS.get(job.get("browser"), "Load engine" if job["kind"] == "load" else ""),
-                    "screen": SIZE_LABELS.get(job.get("size"), ""), "step": "starting", "step_no": 0,
-                    "step_total": 0, "url": project.url, "index": idx}
-                live.push(force=True)
-                if project.reset_url:
-                    try:
-                        async with httpx.AsyncClient(timeout=10, verify=False) as c:
-                            await c.get(project.reset_url)
-                    except httpx.HTTPError:
-                        pass
-                t0 = time.perf_counter()
-                if job["kind"] == "load":
-                    outcome = await _load_job(project, case, settings, live, stop)
-                else:
-                    outcome = await _browser_job(pool, project, case, job, secrets, plans, live, stop,
-                                                 frame_path, run_dir, idx)
-                if outcome is None:   # stopped mid-case
-                    break
-                res = models.Result(
-                    run_id=run.id, test_case_id=case.id, case_id=case.case_id, scenario=case.scenario,
-                    type=case.type, priority=case.priority,
-                    browser=BROWSER_LABELS.get(job.get("browser"), "") if job["kind"] == "browser" else "Load engine",
-                    screen=SIZE_LABELS.get(job.get("size"), "") if job["kind"] == "browser" else "",
-                    status=outcome["status"], reason=outcome["reason"], screenshot=outcome.get("screenshot"),
-                    duration_ms=round((time.perf_counter() - t0) * 1000), details=outcome.get("details", {}))
-                db.add(res)
-                run.done_jobs = idx
-                run.passed += res.status == "Pass"
-                run.failed += res.status == "Fail"
-                run.errors += res.status == "Error"
-                db.commit()
-        db.refresh(run)
-        finalize(db, run)
-        run.summary = write_summary(project.name, list(run.results), run.metrics)
-        run.status = "stopped" if stop.is_set() else "done"
+        _finish(db, run, stop.is_set())
     except Exception as e:
         log.exception("run %s crashed", run_id)
         db.rollback()
@@ -214,10 +250,10 @@ async def _execute(run_id: int):
         run.status = "error"
         run.error = f"{type(e).__name__}: {e}"[:1000]
         run.summary = run.summary or "The run stopped because of an internal error: " + run.error
-        traceback.print_exc()
-    finally:
         run.finished_at = models.now()
         db.commit()
+        traceback.print_exc()
+    finally:
         db.close()
         watcher.cancel()
         live["current"] = None
@@ -225,7 +261,64 @@ async def _execute(run_id: int):
         STOP_EVENTS.pop(run_id, None)
 
 
-async def _browser_job(pool, project, case, job, secrets, plans, live, stop, frame_path: str, run_dir: str, idx):
+LOCK_SECONDS = 330
+
+
+async def advance(run_id: int) -> str:
+    """cloud mode: run the next job of a run (one test per HTTP request).
+
+    The open Live Run page keeps calling this until the run is finished, so no
+    long-running process is needed. Returns the run status afterwards, or "busy"."""
+    db = SessionLocal()
+    try:
+        now = models.now()
+        stale = now - timedelta(seconds=40)
+        claimed = db.execute(
+            update(models.Run)
+            .where(models.Run.id == run_id, models.Run.status.in_(["queued", "running"]),
+                   or_(models.Run.lock_until.is_(None), models.Run.lock_until < now,
+                       models.Run.heartbeat_at.is_(None), models.Run.heartbeat_at < stale))
+            .values(lock_until=now + timedelta(seconds=LOCK_SECONDS), heartbeat_at=now)).rowcount
+        db.commit()
+        run = db.get(models.Run, run_id)
+        if not claimed:
+            return "busy" if run and run.status in ("queued", "running") else (run.status if run else "gone")
+        jobs = _jobs_for(run)
+        _start(db, run, jobs)
+        stop = threading.Event()
+        idx = run.done_jobs + 1
+        try:
+            if run.stop_requested or idx > len(jobs):
+                _finish(db, run, stopped=bool(run.stop_requested) and idx <= len(jobs))
+                return run.status
+            live = LiveState(run_id, run.live)
+            watcher = asyncio.create_task(_watch_stop(run_id, stop))
+            try:
+                async with BrowserPool() as pool:
+                    res = await _run_job(db, run, idx, jobs[idx - 1], pool, live, stop)
+            finally:
+                watcher.cancel()
+            db.refresh(run)
+            if res is None or run.stop_requested:
+                _finish(db, run, stopped=True)
+            elif run.done_jobs >= len(jobs):
+                _finish(db, run, stopped=False)
+            return run.status
+        except Exception as e:
+            log.exception("advance %s failed", run_id)
+            db.rollback()
+            run = db.get(models.Run, run_id)
+            run.error = f"Test {idx}: {type(e).__name__}: {e}"[:1000]
+            db.commit()
+            raise
+        finally:
+            db.execute(update(models.Run).where(models.Run.id == run_id).values(lock_until=None))
+            db.commit()
+    finally:
+        db.close()
+
+
+async def _browser_job(pool, project, case, job, secrets, live, stop, frame_path: str, run_dir: str, idx):
     w, h = SIZES[job["size"]]
     details: dict = {"browser": job["browser"], "screen": f"{w}x{h}"}
     try:
@@ -264,11 +357,12 @@ async def _browser_job(pool, project, case, job, secrets, plans, live, stop, fra
         resp = await page.goto(project.url, wait_until="domcontentloaded")
         await frame(force=True)
         start_snap = await snapshot(page)
-        if case.id not in plans:
-            plans[case.id] = await asyncio.to_thread(plan_case, case, start_snap, project.url)
-        plan = plans[case.id]
+        plan = await _get_plan(case, start_snap, project.url, live)
         details["actions"] = plan["actions"]
+        details["checks"] = plan.get("checks") or []
         details["interpreter"] = plan["source"]
+        if plan.get("model"):
+            details["model"] = plan["model"]
 
         async def repair(done, failed, err, snap):
             return await asyncio.to_thread(repair_plan, case, done, failed, err, snap, project.url)
@@ -282,9 +376,14 @@ async def _browser_job(pool, project, case, job, secrets, plans, live, stop, fra
         await frame(force=True)
         shot = f"{run_dir}/r{idx}.jpg"
         await asyncio.to_thread(storage.save_file, shot, await page.screenshot(type="jpeg", quality=80))
-        jpeg = await page.screenshot(type="jpeg", quality=60)
-        verdict = await asyncio.to_thread(judge_case, case, obs, jpeg)
-        details["observations"] = {k: v for k, v in obs.items() if k != "page_text"}
+        if plan.get("checks"):
+            checks = await evaluate_checks(page, plan["checks"], obs)
+            details["check_results"] = checks
+            verdict = verdict_from_checks(checks, obs)
+        else:
+            jpeg = await page.screenshot(type="jpeg", quality=60)
+            verdict = await asyncio.to_thread(judge_case, case, obs, jpeg)
+        details["observations"] = {k: v for k, v in obs.items() if k not in ("page_text", "page_text_full")}
         details["page_excerpt"] = obs.get("page_text", "")[:600]
         details["judge"] = verdict.get("by")
         if live["current"]:
@@ -310,11 +409,52 @@ async def _browser_job(pool, project, case, job, secrets, plans, live, stop, fra
             pass
 
 
+_RULE_PLANS: dict[tuple, dict] = {}
+
+
+async def _get_plan(case, snap, base_url, live) -> dict:
+    """AI plans are saved on the test case, so a case costs one AI request until its text changes."""
+    h = plan_hash(case, base_url)
+    cached = case.ai_plan if isinstance(case.ai_plan, dict) else None
+    if cached and cached.get("hash") == h and cached.get("plan"):
+        return cached["plan"]
+    key = (case.id, h)
+    if key in _RULE_PLANS:
+        return _RULE_PLANS[key]
+    if live.get("current") and ai.enabled():
+        live["current"]["step"] = "AI is reading the steps"
+        live.push(force=True)
+    plan = await asyncio.to_thread(plan_case, case, snap, base_url)
+    if plan["source"] == "ai":
+        with SessionLocal() as s2:
+            s2.execute(update(models.TestCase).where(models.TestCase.id == case.id)
+                       .values(ai_plan={"hash": h, "plan": plan}))
+            s2.commit()
+        case.ai_plan = {"hash": h, "plan": plan}
+    else:
+        _RULE_PLANS[key] = plan
+    return plan
+
+
+def verdict_from_checks(checks: list[dict], obs: dict) -> dict:
+    failed_steps = obs.get("failed_actions") or []
+    bad = [c for c in checks if not c["ok"]]
+    if failed_steps and bad:
+        fa = failed_steps[0]
+        return {"status": "Error", "by": "checks",
+                "reason": f"The robot could not finish the steps: {fa['action']} ({fa['error']})."}
+    if bad:
+        c = bad[0]
+        return {"status": "Fail", "by": "checks", "reason": f"Expected {c['description']}, but {c['detail']}."}
+    passed = "; ".join(c["description"] for c in checks[:3])
+    return {"status": "Pass", "by": "checks", "reason": f"All {len(checks)} checks passed: {passed}."}
+
+
 async def _load_job(project, case, settings, live, stop):
     p = parse_load(case, settings.get("load_users") or 100)
     users = int(settings.get("load_users") or p["users"])
     users = max(1, min(users, LOAD_MAX_USERS))
-    duration = max(5, min(p["duration_s"], LOAD_MAX_DURATION))
+    duration = max(5, min(p["duration_s"], LOAD_MAX_DURATION, 45 if RUN_MODE == "cloud" else 10 ** 6))
     base = project.url.rstrip("/")
     url = base + p["path"] if p["path"] else base
     if p["path"]:

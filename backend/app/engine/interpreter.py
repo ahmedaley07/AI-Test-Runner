@@ -32,11 +32,33 @@ for example "typing the email" or "clicking \\"Sign in\\"".
 Special targets you may use instead of a selector: "@email", "@password", "@submit", "@text"
 (first text box), "@search", and "@link:<regex>" (a link whose text matches)."""
 
+CHECK_SCHEMA = """Checks run after the actions, on the final page, and decide Pass/Fail without you.
+Allowed checks (each one a JSON object, all must pass):
+- {"check":"url_contains","value":"/inventory"}            {"check":"url_not_contains","value":"..."}
+- {"check":"text_visible","text":"exact words the page should show"}   (case-insensitive)
+- {"check":"text_absent","text":"..."}
+- {"check":"element_visible","selector":"<css>"}            {"check":"element_absent","selector":"<css>"}
+- {"check":"element_text","selector":"<css>","text":"..."}  (element's text contains it)
+- {"check":"element_count","selector":"<css>","min":1,"max":10}
+- {"check":"sorted","selector":"<css of each value>","order":"asc|desc","numeric":true}
+- {"check":"status_in","values":[401,403,404]}             (HTTP status of the last page load)
+- {"check":"load_time_under","ms":3000}                     (needs a measure_load action)
+- {"check":"fits_screen"}          no horizontal scroll and no menu/button cut off
+- {"check":"no_script_ran"}        no JavaScript alert/dialog appeared
+- {"check":"no_error_details"}     no SQL errors or stack traces on the page
+- {"check":"no_broken_links"}      (needs a check_links action)
+Every check may have "description": a short phrase such as "error message shown".
+Write checks for exactly what the EXPECTED RESULT says, using selectors and texts from the page
+where you can. Do not invent exact wording you have not seen; prefer a short distinctive part."""
+
 PLAN_SYSTEM = f"""You are the step interpreter of AI Test Runner, a QA robot.
-Convert one manual test case into browser actions that Playwright will execute.
+Convert one manual test case into browser actions that Playwright will execute,
+plus checks that verify the expected result.
 The browser is already open on the "current page" described below.
 
 {ACTION_SCHEMA}
+
+{CHECK_SCHEMA}
 
 Rules:
 - Prefer selectors copied exactly from the element list. If the element is on another page,
@@ -46,7 +68,9 @@ Rules:
 - Put attack strings in literally, e.g. {SQLI_PAYLOAD} or {XSS_PAYLOAD}.
 - Do not add checks or assertions: a separate step judges the result against the expected result.
 - End with the action that leads to the state the expected result describes.
-Reply with JSON only: {{"actions":[...]}}"""
+- Name test users exactly as the steps do (e.g. "standard_user"); use the placeholders only for
+  "valid / correct" credentials with no user named.
+Reply with JSON only: {{"actions":[...],"checks":[...]}}"""
 
 REPAIR_SYSTEM = f"""You are the step interpreter of AI Test Runner, a QA robot.
 An action failed while running a test case. Look at the current page and return the actions
@@ -105,14 +129,25 @@ def _valid_actions(data) -> list | None:
     return [a for a in data["actions"] if isinstance(a, dict) and a.get("action")]
 
 
+def plan_hash(case, base_url: str) -> str:
+    import hashlib
+    raw = "|".join([PLAN_VERSION, base_url, case.scenario or "", case.steps or "", case.expected or ""])
+    return hashlib.sha1(raw.encode()).hexdigest()
+
+
+PLAN_VERSION = "2"
+
+
 def plan_case(case, snapshot: dict, base_url: str) -> dict:
-    """Return {"actions": [...], "source": "claude"|"rules"}."""
+    """Return {"actions": [...], "checks": [...], "source": "ai"|"rules"}."""
     if ai.enabled():
         content = f"Base URL: {base_url}\n{_snapshot_text(snapshot)}\n\n{_case_text(case)}"
-        actions = _valid_actions(ai.ask_json(PLAN_SYSTEM, content))
+        data = ai.ask_json(PLAN_SYSTEM, content, max_tokens=2500)
+        actions = _valid_actions(data)
         if actions:
-            return {"actions": actions, "source": "claude"}
-    return {"actions": rule_plan(case, snapshot), "source": "rules"}
+            checks = [c for c in (data.get("checks") or []) if isinstance(c, dict) and c.get("check")]
+            return {"actions": actions, "checks": checks, "source": "ai", "model": ai.provider()}
+    return {"actions": rule_plan(case, snapshot), "checks": [], "source": "rules"}
 
 
 def repair_plan(case, done: list, failed: dict, error: str, snapshot: dict, base_url: str) -> list | None:

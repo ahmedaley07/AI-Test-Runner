@@ -273,6 +273,13 @@ select.cell-input { padding: 14px; }
 .warn-text { color: #ff9f0a; }
 .sum-note code { background: #3a3a3c; color: #fff; }
 
+.chip.off { opacity: .4; cursor: not-allowed; }
+.keep-open { margin: -18px 0 18px; }
+.check-list { list-style: none; padding: 0; margin: 6px 0; line-height: 1.8; }
+.check-list .ok { color: var(--green); }
+.check-list .bad { color: var(--red); }
+.check-list span { color: var(--muted); }
+
 /* ---------- report */
 .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 20px; }
 .kpi { padding: 26px 26px; display: flex; flex-direction: column; justify-content: center; }
