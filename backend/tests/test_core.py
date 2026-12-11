@@ -159,3 +159,21 @@ def test_verdict_from_checks():
     assert ok["status"] == "Pass"
     bad = verdict_from_checks([{"description": "error shown", "ok": False, "detail": '"Sorry" is not on the page'}], {})
     assert bad["status"] == "Fail" and "Sorry" in bad["reason"]
+
+
+def test_ai_falls_back_to_groq_when_openrouter_quota_is_used(monkeypatch):
+    from app.engine import ai
+    monkeypatch.setattr(ai, "ANTHROPIC_API_KEY", "")
+    monkeypatch.setattr(ai, "OPENROUTER_API_KEY", "or-key")
+    monkeypatch.setattr(ai, "GROQ_API_KEY", "groq-key")
+    ai._cooldown.clear()
+    calls = []
+
+    def fake(name, url, key, models, system, content, max_tokens, vision):
+        calls.append(name)
+        return (None, True) if name == "OpenRouter" else ('{"ok": 1}', False)
+    monkeypatch.setattr(ai, "_openai_compatible", fake)
+    assert ai.ask_json("s", "hi") == {"ok": 1}
+    assert ai.ask_json("s", "hi") == {"ok": 1}
+    assert calls == ["OpenRouter", "Groq", "Groq"]   # OpenRouter skipped while on cooldown
+    ai._cooldown.clear()

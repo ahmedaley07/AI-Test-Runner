@@ -112,7 +112,7 @@ async def _watch_stop(run_id: int, stop: threading.Event):
 
 def write_summary(project_name: str, results, metrics: dict) -> str:
     bad = [r for r in results if r.status != "Pass"]
-    if ai.enabled():
+    if ai.enabled() and bad:   # an all-pass run needs no AI request
         payload = {"site": project_name, "pass_rate": metrics["pass_rate"], "executed": metrics["executed"],
                    "failed_by_severity": metrics["failed_by_severity"], "verdict": metrics["verdict"],
                    "failures": [{"id": r.case_id, "scenario": r.scenario, "priority": r.priority,
