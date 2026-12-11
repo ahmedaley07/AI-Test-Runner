@@ -100,6 +100,16 @@ CLOUD = RUN_MODE == "cloud" or bool(BROWSER_WS_ENDPOINT and RUN_MODE != "local")
 CLOUD_BROWSERS = {"chrome", "edge"}   # the cloud browser is Chromium
 
 
+def _vendor_libs():
+    """Vercel's Python runtime lacks libatomic.so.1, which Playwright's Node driver needs."""
+    import os
+    from pathlib import Path
+    from ..config import IS_VERCEL
+    vendor = Path(__file__).resolve().parents[2] / "vendor" / "lib"
+    if IS_VERCEL and vendor.is_dir() and str(vendor) not in os.environ.get("LD_LIBRARY_PATH", ""):
+        os.environ["LD_LIBRARY_PATH"] = f"{vendor}:{os.environ.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+
+
 class BrowserPool:
     """Starts each browser engine once per run and hands out fresh contexts.
 
@@ -113,6 +123,7 @@ class BrowserPool:
         self._cloud = []
 
     async def __aenter__(self):
+        _vendor_libs()
         self.pw = await async_playwright().start()
         return self
 
