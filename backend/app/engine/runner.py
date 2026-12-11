@@ -6,12 +6,13 @@ import logging
 import threading
 import time
 import traceback
-from pathlib import Path
 
 import httpx
 
-from .. import models
-from ..config import FILES_DIR, LOAD_MAX_DURATION, LOAD_MAX_USERS
+from sqlalchemy import update
+
+from .. import models, storage
+from ..config import LOAD_MAX_DURATION, LOAD_MAX_USERS, RUN_MODE
 from ..db import SessionLocal
 from . import ai
 from .browser import (BROWSER_LABELS, SIZE_LABELS, SIZES, BrowserPool, BrowserUnavailable, Executor,
@@ -24,8 +25,7 @@ from .metrics import compute_metrics
 log = logging.getLogger("runner")
 
 STOP_EVENTS: dict[int, threading.Event] = {}
-LIVE: dict[int, dict] = {}          # run_id -> live state for the Live Run screen
-_LOCK = threading.Lock()
+LIVE_EVERY = 0.7   # seconds between live-state writes to the database
 
 SUMMARY_SYSTEM = """You write the summary at the top of a software test report for a tester and a
 project manager. In 2-3 short plain-English sentences: say how the site did overall, name what failed
@@ -53,18 +53,54 @@ def build_jobs(cases, settings: dict) -> list[dict]:
 
 
 def start_run(run_id: int):
-    STOP_EVENTS[run_id] = threading.Event()
-    LIVE[run_id] = {"current": None, "recent": [], "frame": None, "frame_version": 0, "load": None}
+    """local mode: run in a background thread here. worker mode: leave it queued for app.worker."""
+    if RUN_MODE != "local":
+        return
     t = threading.Thread(target=lambda: asyncio.run(_execute(run_id)), name=f"run-{run_id}", daemon=True)
     t.start()
 
 
-def stop_run(run_id: int) -> bool:
+def stop_run(run_id: int) -> None:
     ev = STOP_EVENTS.get(run_id)
     if ev:
         ev.set()
-        return True
-    return False
+    with SessionLocal() as db:   # the worker (maybe on another machine) watches this flag
+        db.execute(update(models.Run).where(models.Run.id == run_id).values(stop_requested=True))
+        db.commit()
+
+
+class LiveState(dict):
+    """Live Run screen state, written to runs.live (throttled) so any server can read it."""
+
+    def __init__(self, run_id: int):
+        super().__init__(current=None, frame=None, frame_version=0, load=None)
+        self.run_id = run_id
+        self._last = 0.0
+
+    def push(self, force: bool = False):
+        if not force and time.monotonic() - self._last < LIVE_EVERY:
+            return
+        self._last = time.monotonic()
+        try:
+            with SessionLocal() as db:
+                db.execute(update(models.Run).where(models.Run.id == self.run_id)
+                           .values(live=json.loads(json.dumps(dict(self), default=str)),
+                                   heartbeat_at=models.now()))
+                db.commit()
+        except Exception as e:   # live view is best effort
+            log.warning("live update failed: %s", e)
+
+
+async def _watch_stop(run_id: int, stop: threading.Event):
+    while not stop.is_set():
+        await asyncio.sleep(2)
+        try:
+            with SessionLocal() as db:
+                run = db.get(models.Run, run_id)
+                if run is None or run.stop_requested:
+                    stop.set()
+        except Exception:
+            pass
 
 
 def write_summary(project_name: str, results, metrics: dict) -> str:
@@ -110,11 +146,13 @@ async def _execute(run_id: int):
     db = SessionLocal()
     run = db.get(models.Run, run_id)
     project = run.project
-    stop = STOP_EVENTS[run_id]
-    live = LIVE[run_id]
-    run_dir = FILES_DIR / "runs" / str(run_id)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    frame_path = run_dir / "live.jpg"
+    stop = STOP_EVENTS.setdefault(run_id, threading.Event())
+    if run.stop_requested:
+        stop.set()
+    live = LiveState(run_id)
+    watcher = asyncio.create_task(_watch_stop(run_id, stop))
+    run_dir = f"runs/{run_id}"
+    frame_path = f"{run_dir}/live.jpg"
     settings = run.settings or {}
     cases = list(project.cases)
     jobs = build_jobs(cases, settings)
@@ -136,6 +174,7 @@ async def _execute(run_id: int):
                     "browser": BROWSER_LABELS.get(job.get("browser"), "Load engine" if job["kind"] == "load" else ""),
                     "screen": SIZE_LABELS.get(job.get("size"), ""), "step": "starting", "step_no": 0,
                     "step_total": 0, "url": project.url, "index": idx}
+                live.push(force=True)
                 if project.reset_url:
                     try:
                         async with httpx.AsyncClient(timeout=10, verify=False) as c:
@@ -163,9 +202,6 @@ async def _execute(run_id: int):
                 run.failed += res.status == "Fail"
                 run.errors += res.status == "Error"
                 db.commit()
-                live["recent"].append({"id": res.id, "case_id": res.case_id, "scenario": res.scenario,
-                                       "status": res.status, "browser": res.browser, "screen": res.screen,
-                                       "duration_ms": res.duration_ms})
         db.refresh(run)
         finalize(db, run)
         run.summary = write_summary(project.name, list(run.results), run.metrics)
@@ -183,11 +219,13 @@ async def _execute(run_id: int):
         run.finished_at = models.now()
         db.commit()
         db.close()
+        watcher.cancel()
         live["current"] = None
+        live.push(force=True)
         STOP_EVENTS.pop(run_id, None)
 
 
-async def _browser_job(pool, project, case, job, secrets, plans, live, stop, frame_path: Path, run_dir: Path, idx):
+async def _browser_job(pool, project, case, job, secrets, plans, live, stop, frame_path: str, run_dir: str, idx):
     w, h = SIZES[job["size"]]
     details: dict = {"browser": job["browser"], "screen": f"{w}x{h}"}
     try:
@@ -197,16 +235,20 @@ async def _browser_job(pool, project, case, job, secrets, plans, live, stop, fra
     if job["browser"] in pool.notes:
         details["note"] = pool.notes[job["browser"]]
 
-    async def frame():
+    last_frame = [0.0]
+
+    async def frame(force: bool = False):
+        if not force and time.monotonic() - last_frame[0] < LIVE_EVERY:
+            return
+        last_frame[0] = time.monotonic()
         try:
-            data = await page.screenshot(type="jpeg", quality=55)
-            tmp = frame_path.with_suffix(".tmp")
-            tmp.write_bytes(data)
-            tmp.replace(frame_path)
+            data = await page.screenshot(type="jpeg", quality=50)
+            await asyncio.to_thread(storage.save_file, frame_path, data)
             live["frame_version"] += 1
-            live["frame"] = f"runs/{frame_path.parent.name}/live.jpg"
+            live["frame"] = frame_path
             if live["current"]:
                 live["current"]["url"] = page.url
+            live.push(force=True)
         except Exception:
             pass
 
@@ -216,10 +258,11 @@ async def _browser_job(pool, project, case, job, secrets, plans, live, stop, fra
             if n:
                 live["current"]["step_no"], live["current"]["step_total"] = n, total
         await frame()
+        live.push()
 
     try:
         resp = await page.goto(project.url, wait_until="domcontentloaded")
-        await frame()
+        await frame(force=True)
         start_snap = await snapshot(page)
         if case.id not in plans:
             plans[case.id] = await asyncio.to_thread(plan_case, case, start_snap, project.url)
@@ -236,10 +279,9 @@ async def _browser_job(pool, project, case, job, secrets, plans, live, stop, fra
         await ex.run(list(plan["actions"]), repair=repair)
         await page.wait_for_timeout(300)
         obs = await ex.finish()
-        await frame()
-        shot_name = f"r{idx}.png"
-        png = await page.screenshot(type="png")
-        (run_dir / shot_name).write_bytes(png)
+        await frame(force=True)
+        shot = f"{run_dir}/r{idx}.jpg"
+        await asyncio.to_thread(storage.save_file, shot, await page.screenshot(type="jpeg", quality=80))
         jpeg = await page.screenshot(type="jpeg", quality=60)
         verdict = await asyncio.to_thread(judge_case, case, obs, jpeg)
         details["observations"] = {k: v for k, v in obs.items() if k != "page_text"}
@@ -248,17 +290,17 @@ async def _browser_job(pool, project, case, job, secrets, plans, live, stop, fra
         if live["current"]:
             live["current"]["step"] = f"{verdict['status']}: {verdict['reason']}"
         return {"status": verdict["status"], "reason": verdict["reason"],
-                "screenshot": f"runs/{run_dir.name}/{shot_name}", "details": details}
+                "screenshot": shot, "details": details}
     except asyncio.CancelledError:
         return None
     except Exception as e:
         msg = str(e).split("\n")[0][:300]
         shot = None
         try:
-            (run_dir / f"r{idx}.png").write_bytes(await page.screenshot(type="png"))
-            shot = f"runs/{run_dir.name}/r{idx}.png"
+            shot = f"{run_dir}/r{idx}.jpg"
+            await asyncio.to_thread(storage.save_file, shot, await page.screenshot(type="jpeg", quality=80))
         except Exception:
-            pass
+            shot = None
         return {"status": "Error", "reason": f"The robot hit a problem: {msg}", "screenshot": shot,
                 "details": details}
     finally:
@@ -285,12 +327,14 @@ async def _load_job(project, case, settings, live, stop):
     live["load"] = {"users": users, "duration_s": duration, "url": url, "timeline": []}
     if live["current"]:
         live["current"].update(step=f"sending {users} users to {url} for {duration} s", url=url)
+    live.push(force=True)
 
     async def on_tick(point, timeline):
         live["load"]["timeline"] = timeline[-300:]
         if live["current"]:
             live["current"]["step"] = (f"{point['users']} users active · {point['rps']} req/s · "
                                        f"avg {point['avg_ms']} ms")
+        await asyncio.to_thread(live.push, True)
 
     m = await run_load(url, users, duration, kind=p["kind"], on_tick=on_tick, stop_event=stop)
     if stop.is_set():

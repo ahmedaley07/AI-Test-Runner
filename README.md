@@ -86,6 +86,47 @@ Open **http://localhost:5173** and sign in with **demo@airunner.dev / demo1234**
 **One-server mode:** run `npm run build` in `frontend/`, then the backend serves the app itself at
 http://localhost:8000 (handy for the demo laptop).
 
+## Live deployment (Vercel + Neon + laptop worker)
+
+The website and API run on **Vercel**, data lives in **Neon Postgres**, and the browser robot runs
+in a small **worker** on your laptop, because Vercel's serverless functions cannot run a browser:
+
+```
+ Browser ──► Vercel: React app + FastAPI (/api, /files, /practice) ──► Neon Postgres
+                                                                          ▲
+                        your laptop: python -m app.worker ── Playwright ──┘  (picks queued runs,
+                                                                             writes live frames,
+                                                                             screenshots, results)
+```
+
+**Run tests on the live site**
+
+1. Set up the backend once (see Quick start, step 1: venv, `pip install -r requirements.txt`, `playwright install`).
+2. In `backend/.env` put the **same** database the site uses:
+   ```
+   DATABASE_URL=postgresql://...   # Neon console → project ai-test-runner → Connect (or Vercel → Settings → Environment Variables)
+   ANTHROPIC_API_KEY=...           # optional, lets Claude read the steps
+   ```
+3. Start the worker and leave it running:
+   ```bash
+   cd backend
+   python -m app.worker
+   ```
+4. Open the live site → Run Settings shows **Test worker: Online** → **Start Run**.
+   If the worker is off, the run waits in the queue and starts as soon as the worker comes online.
+
+**Deploy your own copy**
+
+1. Create a Postgres database (Neon free plan works).
+2. Import this repo in Vercel (`vercel.json` already sets the build, the Python function in
+   `api/index.py`, and the routes).
+3. Add environment variables: `DATABASE_URL`, `SECRET_KEY` (long random string), `RUN_MODE=worker`.
+4. Deploy, then create the demo data against the same database:
+   `DATABASE_URL=... python -m app.seed --base https://your-app.vercel.app`
+
+Settings: `RUN_MODE=local` (default off Vercel) runs tests inside the API server itself, so a single
+`uvicorn` on one machine still does everything.
+
 ## Live demo (about 10 minutes)
 
 The backend includes a **practice website** at `http://localhost:8000/practice`, so the demo never
@@ -157,6 +198,8 @@ backend/
     importer.py        Excel/CSV parsing, column mapping, template
     practice_site.py   demo website at /practice
     report_pdf.py      PDF export
+    worker.py          test worker for the hosted site (python -m app.worker)
+    storage.py         screenshots/live frames and shared values in the database
     routers/           auth, projects, cases, runs (REST API)
     engine/
       interpreter.py   Claude step interpreter + rule-based fallback
@@ -166,6 +209,8 @@ backend/
       metrics.py       pass rate, severity, response times, verdict, run compare
       runner.py        run orchestration (background thread per run)
   tests/               pytest: import, interpreter, judge, metrics, API, practice site
+api/index.py           Vercel entry point (wraps backend/app/main.py)
+vercel.json            Vercel build + routes
 frontend/              React + Vite: Login, Projects, Test Cases, Run Settings, Live Run, Report, History
 load/locustfile.py     big load tests
 samples/               sample test cases (CSV)

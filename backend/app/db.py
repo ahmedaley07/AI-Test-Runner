@@ -1,10 +1,12 @@
 from sqlalchemy import create_engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
+from sqlalchemy.pool import NullPool
 
-from .config import DATABASE_URL
+from .config import DATABASE_URL, IS_VERCEL
 
 connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
-engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
+kwargs = {"poolclass": NullPool} if IS_VERCEL else {"pool_pre_ping": True}
+engine = create_engine(DATABASE_URL, connect_args=connect_args, **kwargs)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
 

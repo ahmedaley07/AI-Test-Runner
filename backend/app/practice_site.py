@@ -5,12 +5,16 @@ control, a search box that escapes input, a footer, and ONE deliberate bug: on s
 screens the "Get started" buttons push the page wider than the phone (TC-10 fails).
 Turn the bug off with /practice/__bugs?mobile=0 and re-run to demo regression testing.
 """
+import hashlib
+import hmac
 import html
-import secrets
 import time
 
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+
+from . import storage
+from .config import SECRET_KEY
 
 router = APIRouter(prefix="/practice", include_in_schema=False)
 
@@ -23,7 +27,30 @@ PRODUCTS = [
     ("Laptop Stand", 3299), ("Noise-cancelling Headphones", 15999), ("Webcam 1080p", 6499),
 ]
 MAX_ATTEMPTS = 5
-STATE = {"attempts": {}, "locked": {}, "sessions": {}, "bugs": {"mobile": True}}
+# Shared in the database (kv table) so it also works on serverless hosting with many instances.
+_DEFAULT = {"attempts": {}, "locked": {}, "bugs": {"mobile": True}}
+_cache = {"bugs": None, "at": 0.0}
+
+
+def _state() -> dict:
+    s = storage.get_value("practice") or {}
+    return {**_DEFAULT, **s}
+
+
+def _save(s: dict) -> None:
+    storage.set_value("practice", s)
+    _cache["bugs"], _cache["at"] = s["bugs"], time.monotonic()
+
+
+def _bugs() -> dict:
+    if _cache["bugs"] is None or time.monotonic() - _cache["at"] > 3:
+        _cache["bugs"], _cache["at"] = _state()["bugs"], time.monotonic()
+    return _cache["bugs"]
+
+
+def _sign(uid: int) -> str:   # stateless session cookie: "<uid>.<hmac>"
+    mac = hmac.new(SECRET_KEY.encode(), f"practice:{uid}".encode(), hashlib.sha256).hexdigest()[:32]
+    return f"{uid}.{mac}"
 
 CSS = """
 *{box-sizing:border-box}body{margin:0;font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;color:#1d1d1f;background:#fafafa}
@@ -46,7 +73,7 @@ BUG_CSS = ".cta{min-width:620px}.cta .btn{white-space:nowrap;padding:14px 40px}"
 def _page(title: str, body: str, user=None) -> HTMLResponse:
     nav = ('<a href="/practice/dashboard">Dashboard</a><a href="/practice/logout">Log out</a>' if user
            else '<a href="/practice/">Home</a><a href="/practice/search">Shop</a><a href="/practice/login">Login</a>')
-    bug = BUG_CSS if STATE["bugs"]["mobile"] else ""
+    bug = BUG_CSS if _bugs().get("mobile") else ""
     return HTMLResponse(f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(title)} · Practice Store</title>
 <style>{CSS}{bug}</style></head><body>
@@ -57,9 +84,14 @@ def _page(title: str, body: str, user=None) -> HTMLResponse:
 
 
 def _user(request: Request):
-    sid = request.cookies.get("practice_session")
-    uid = STATE["sessions"].get(sid)
-    return (uid, USERS[uid]) if uid else (None, None)
+    raw = request.cookies.get("practice_session") or ""
+    try:
+        uid = int(raw.split(".")[0])
+    except ValueError:
+        return None, None
+    if uid in USERS and hmac.compare_digest(raw, _sign(uid)):
+        return uid, USERS[uid]
+    return None, None
 
 
 @router.get("/", response_class=HTMLResponse)
@@ -117,23 +149,25 @@ def login(email: str = Form(""), password: str = Form("")):
     if errors:
         return _page("Login", _login_form(email, errors))
     key = email.lower()
-    until = STATE["locked"].get(key)
+    state = _state()
+    until = state["locked"].get(key)
     if until and until > time.time():
         return _page("Login", _login_form(email, alert="Your account is locked after 5 failed attempts. "
                                                        "Try again in 15 minutes."))
     uid = next((i for i, u in USERS.items() if u["email"] == key and u["password"] == password), None)
     if not uid:   # plain dictionary lookup: no SQL, so injection text is just a wrong email
-        STATE["attempts"][key] = STATE["attempts"].get(key, 0) + 1
-        if STATE["attempts"][key] >= MAX_ATTEMPTS:
-            STATE["locked"][key] = time.time() + 15 * 60
+        state["attempts"][key] = state["attempts"].get(key, 0) + 1
+        if state["attempts"][key] >= MAX_ATTEMPTS:
+            state["locked"][key] = time.time() + 15 * 60
+            _save(state)
             return _page("Login", _login_form(email, alert="Your account is locked after 5 failed attempts. "
                                                            "Try again in 15 minutes."))
+        _save(state)
         return _page("Login", _login_form(email, alert="Invalid email or password."))
-    STATE["attempts"].pop(key, None)
-    sid = secrets.token_urlsafe(16)
-    STATE["sessions"][sid] = uid
+    if state["attempts"].pop(key, None) is not None:
+        _save(state)
     resp = RedirectResponse("/practice/dashboard", 303)
-    resp.set_cookie("practice_session", sid, httponly=True, samesite="lax", path="/practice")
+    resp.set_cookie("practice_session", _sign(uid), httponly=True, samesite="lax", path="/practice")
     return resp
 
 
@@ -163,7 +197,6 @@ def account(request: Request, id: int = 0):
 
 @router.get("/logout")
 def logout(request: Request):
-    STATE["sessions"].pop(request.cookies.get("practice_session"), None)
     resp = RedirectResponse("/practice/", 303)
     resp.delete_cookie("practice_session", path="/practice")
     return resp
@@ -186,12 +219,15 @@ def info(request: Request, page: str):
 
 def _internal(request: Request, page: str):
     if page == "__reset":   # called by the runner before every test case
-        STATE["attempts"].clear()
-        STATE["locked"].clear()
+        state = _state()
+        state["attempts"], state["locked"] = {}, {}
+        _save(state)
         return JSONResponse({"ok": True})
     if page == "__bugs":
+        state = _state()
         mobile = request.query_params.get("mobile")
         if mobile is not None:
-            STATE["bugs"]["mobile"] = mobile not in ("0", "false", "off")
-        return JSONResponse({"bugs": STATE["bugs"]})
+            state["bugs"] = {**state["bugs"], "mobile": mobile not in ("0", "false", "off")}
+            _save(state)
+        return JSONResponse({"bugs": state["bugs"]})
     return JSONResponse({"error": "unknown"}, status_code=404)

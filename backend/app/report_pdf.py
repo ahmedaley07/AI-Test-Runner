@@ -9,7 +9,7 @@ from reportlab.lib.units import mm
 from reportlab.platypus import (Image, KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table,
                                 TableStyle)
 
-from .config import FILES_DIR
+from . import storage
 
 INK = colors.HexColor("#1d1d1f")
 MUTED = colors.HexColor("#6e6e73")
@@ -113,12 +113,12 @@ def build_pdf(run, project, results, author: str = "") -> bytes:
     if bad:
         story += [PageBreak(), Paragraph("Failed cases with screenshots", st["h2"])]
         for r in bad[:12]:
-            path = FILES_DIR / r.screenshot
+            f = storage.load_file(r.screenshot)
             block = [Paragraph(f"<b>{_esc(r.case_id)} {_esc(r.scenario)}</b> · {_esc(r.browser)} {_esc(r.screen)}",
                                st["body"]),
                      Paragraph(_esc(r.reason), st["muted"])]
-            if path.exists():
-                img = Image(str(path))
+            if f:
+                img = Image(io.BytesIO(f.data))
                 ratio = img.imageHeight / img.imageWidth
                 img.drawWidth = 120 * mm
                 img.drawHeight = min(120 * mm * ratio, 150 * mm)

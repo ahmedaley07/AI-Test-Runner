@@ -108,12 +108,16 @@ export default function RunSettings() {
             <div><span>Estimated time</span><b>{preview ? estText : '–'}</b></div>
             <div><span>Site</span><b>{project ? host(project.url) : '–'}</b></div>
             <div><span>Step reader</span><b>{preview ? (preview.ai_enabled ? 'Claude AI' : 'Built-in rules') : '–'}</b></div>
+            {preview?.run_mode === 'worker' && (
+              <div><span>Test worker</span><b className={preview.worker_online ? 'ok-text' : 'warn-text'}>{preview.worker_online ? `Online · ${preview.worker_name}` : 'Offline'}</b></div>
+            )}
           </div>
           <ErrorNote error={error} />
           <button className="btn btn-run" onClick={start} disabled={busy || !preview?.jobs}>
             <PlayFill /> {busy ? 'Starting…' : 'Start Run'}
           </button>
-          {preview && !preview.ai_enabled && <p className="sum-note">Add ANTHROPIC_API_KEY on the server to let Claude read any step.</p>}
+          {preview?.run_mode === 'worker' && !preview.worker_online && <p className="sum-note">Start the worker on your laptop (<code>python -m app.worker</code>). You can press Start Run now; the run waits for it.</p>}
+          {preview && !preview.ai_enabled && <p className="sum-note">Add ANTHROPIC_API_KEY {preview.run_mode === 'worker' ? "to the worker's" : 'to the server'} backend/.env to let Claude read any step.</p>}
         </aside>
       </div>
     </div>

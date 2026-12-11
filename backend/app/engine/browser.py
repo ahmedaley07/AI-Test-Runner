@@ -4,8 +4,12 @@ import re
 import time
 from urllib.parse import urljoin
 
-from playwright.async_api import Error as PWError
-from playwright.async_api import async_playwright
+try:   # the API server on Vercel has no browser; only the worker needs Playwright
+    from playwright.async_api import Error as PWError
+    from playwright.async_api import async_playwright
+except ImportError:   # pragma: no cover
+    PWError = RuntimeError
+    async_playwright = None
 
 from ..config import ACTION_TIMEOUT_MS, CHROME_EXECUTABLE, HEADLESS
 

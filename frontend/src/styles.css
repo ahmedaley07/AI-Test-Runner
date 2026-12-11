@@ -265,6 +265,14 @@ select.cell-input { padding: 14px; }
 .recent-row .muted { font-size: 13px; }
 .ring-dot { width: 20px; height: 20px; border-radius: 50%; border: 2.5px solid #b9d6f8; flex-shrink: 0; }
 
+.worker-wait { max-width: 520px; padding: 30px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.worker-wait h3 { font-size: 20px; margin-top: 8px; }
+.worker-wait p { margin: 4px 0; line-height: 1.5; }
+.worker-wait pre { background: #1d1d1f; color: #fff; border-radius: 12px; padding: 14px 18px; text-align: left; font-size: 14px; width: 100%; margin: 8px 0; }
+.ok-text { color: #30d158; }
+.warn-text { color: #ff9f0a; }
+.sum-note code { background: #3a3a3c; color: #fff; }
+
 /* ---------- report */
 .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 20px; }
 .kpi { padding: 26px 26px; display: flex; flex-direction: column; justify-content: center; }

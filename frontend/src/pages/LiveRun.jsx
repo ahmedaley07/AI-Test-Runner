@@ -6,6 +6,25 @@ import { Fail, Pass, Spinner, Warn } from '../components/Icons.jsx'
 
 const ACTIVE = ['queued', 'running']
 
+function WaitingForWorker({ d }) {
+  if (d.run_mode !== 'worker') return <div className="frame-wait"><Spinner size={28} /><span className="muted">Starting…</span></div>
+  return (
+    <div className="worker-wait">
+      <Spinner size={28} />
+      {d.worker_online ? (
+        <><h3>Worker found: {d.worker_name}</h3><p className="muted">{d.worker_busy ? `It is finishing run #${d.worker_busy} first.` : 'Starting the browser…'}</p></>
+      ) : (
+        <>
+          <h3>Waiting for the test worker</h3>
+          <p className="muted">The website is hosted on Vercel, which cannot run a browser. Start the worker on your laptop and this run begins automatically:</p>
+          <pre>cd backend{'\n'}python -m app.worker</pre>
+          <p className="muted small">The worker needs the same DATABASE_URL as the live site in backend/.env. See README → Live deployment.</p>
+        </>
+      )}
+    </div>
+  )
+}
+
 export default function LiveRun() {
   const { rid } = useParams()
   const nav = useNavigate()
@@ -79,6 +98,8 @@ export default function LiveRun() {
                   <LineChart points={d.load?.timeline} />
                   <p className="muted small">Response time per second (blue) and active users (dashed). No browser is used: the load engine sends plain requests.</p>
                 </div>
+              ) : d.status === 'queued' ? (
+                <WaitingForWorker d={d} />
               ) : d.frame ? (
                 <img src={`${fileUrl(d.frame)}?v=${d.frame_version}`} alt="What the robot sees right now" />
               ) : (

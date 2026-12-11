@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, LargeBinary, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -77,6 +77,9 @@ class Run(Base):
     summary: Mapped[str] = mapped_column(Text, default="")
     verdict: Mapped[str] = mapped_column(String(10), default="")
     error: Mapped[str] = mapped_column(Text, default="")
+    live: Mapped[dict] = mapped_column(JSON, default=dict)          # Live Run screen state
+    stop_requested: Mapped[bool] = mapped_column(Boolean, default=False)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -108,3 +111,20 @@ class Result(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
     run: Mapped[Run] = relationship(back_populates="results")
+
+
+class StoredFile(Base):
+    """Screenshots and live frames, kept in the database so serverless hosting works."""
+    __tablename__ = "stored_files"
+    path: Mapped[str] = mapped_column(String(300), primary_key=True)
+    data: Mapped[bytes] = mapped_column(LargeBinary)
+    content_type: Mapped[str] = mapped_column(String(60), default="image/jpeg")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+
+
+class KV(Base):
+    """Small shared state: worker heartbeat, practice-site counters."""
+    __tablename__ = "kv"
+    key: Mapped[str] = mapped_column(String(80), primary_key=True)
+    value: Mapped[dict] = mapped_column(JSON, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
