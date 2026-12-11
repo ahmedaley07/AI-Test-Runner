@@ -22,6 +22,13 @@ export default function RunSettings() {
   const [preview, setPreview] = useState(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [quota, setQuota] = useState(null)
+  useEffect(() => {
+    api('/ai/check').then((d) => {
+      const f = d.keys?.openrouter?.free_model_daily_requests
+      setQuota({ remaining: f?.remaining, limit: f?.limit, groq: d.keys?.groq?.ok })
+    }).catch(() => {})
+  }, [])
   const settings = s || { types: ['Functional', 'UI', 'Security', 'Performance'], browsers: ['chrome'], sizes: ['desktop', 'mobile'], load_users: 100 }
 
   useEffect(() => {
@@ -113,6 +120,10 @@ export default function RunSettings() {
             <div><span>Site</span><b>{project ? host(project.url) : '–'}</b></div>
             <div><span>Step reader</span><b title={preview?.ai_provider}>{preview ? (preview.ai_enabled ? (preview.ai_provider || 'AI').replace(/\s*\(.*\)/, ' AI') : 'Built-in rules') : '–'}</b></div>
             {preview?.run_mode === 'cloud' && <div><span>Browser</span><b>Cloud Chrome</b></div>}
+            {quota && (quota.remaining != null || quota.groq) && (
+              <div><span>AI requests today</span><b title="OpenRouter free requests left today; Groq takes over when they run out">
+                {quota.remaining != null ? `${quota.remaining} of ${quota.limit} left` : ''}{quota.groq ? (quota.remaining != null ? ' + Groq' : 'Groq') : ''}</b></div>
+            )}
             {preview?.run_mode === 'worker' && (
               <div><span>Test worker</span><b className={preview.worker_online ? 'ok-text' : 'warn-text'}>{preview.worker_online ? `Online · ${preview.worker_name}` : 'Offline'}</b></div>
             )}
