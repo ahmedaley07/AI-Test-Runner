@@ -5,6 +5,8 @@ A tester writes test cases in a table (or imports them from Excel/CSV), gives th
 robot opens a real browser, carries out every step, and returns a Pass/Fail report with screenshots,
 reasons, quality metrics and a Go / No-Go release verdict.
 
+**Live:** https://ai-test-runner-kappa.vercel.app (demo login: `demo@airunner.dev` / `demo1234`; tests need the worker, see *Live deployment*)
+
 > SQA project by **Ahmed Ali**: test design, execution, defect reporting and quality metrics, done by the tool instead of by hand.
 
 | Test Cases | Live Run |
