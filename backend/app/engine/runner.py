@@ -299,6 +299,9 @@ async def advance(run_id: int) -> str:
             finally:
                 watcher.cancel()
             db.refresh(run)
+            if run.error:   # an earlier attempt failed but this one worked
+                run.error = ""
+                db.commit()
             if res is None or run.stop_requested:
                 _finish(db, run, stopped=True)
             elif run.done_jobs >= len(jobs):
@@ -468,6 +471,8 @@ def verdict_from_checks(checks: list[dict], obs: dict) -> dict:
         c = bad[0]
         return {"status": "Fail", "by": "checks", "reason": f"Expected {c['description']}, but {c['detail']}."}
     passed = "; ".join(c["description"] for c in checks[:3])
+    if len(checks) == 1:
+        return {"status": "Pass", "by": "checks", "reason": f"Check passed: {passed}."}
     return {"status": "Pass", "by": "checks", "reason": f"All {len(checks)} checks passed: {passed}."}
 
 
