@@ -158,4 +158,30 @@ def ask_json(system: str, content, max_tokens: int = 1500):
         return None
 
 
+def check_keys() -> dict:
+    """Check each configured AI key without spending chat requests."""
+    out = {}
+    if OPENROUTER_API_KEY:
+        try:
+            r = httpx.get("https://openrouter.ai/api/v1/key", timeout=15,
+                          headers={"Authorization": f"Bearer {OPENROUTER_API_KEY}"})
+            data = (r.json() or {}).get("data", {}) if r.status_code == 200 else {}
+            out["openrouter"] = {"ok": r.status_code == 200, "status": r.status_code,
+                                 **{k: v for k, v in data.items() if k != "label"}}
+        except httpx.HTTPError as e:
+            out["openrouter"] = {"ok": False, "error": str(e)[:200]}
+    if GROQ_API_KEY:
+        try:
+            r = httpx.get("https://api.groq.com/openai/v1/models", timeout=15,
+                          headers={"Authorization": f"Bearer {GROQ_API_KEY}"})
+            ids = [m.get("id") for m in (r.json() or {}).get("data", [])] if r.status_code == 200 else []
+            out["groq"] = {"ok": r.status_code == 200, "status": r.status_code,
+                           "models_available": [m for m in GROQ_MODELS if m in ids]}
+        except httpx.HTTPError as e:
+            out["groq"] = {"ok": False, "error": str(e)[:200]}
+    if ANTHROPIC_API_KEY:
+        out["anthropic"] = {"ok": True, "note": "not checked"}
+    return out
+
+
 CLAUDE_MODEL = CLAUDE_MODEL  # re-exported for the worker banner

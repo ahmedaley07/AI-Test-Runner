@@ -58,6 +58,12 @@ def status():
     return worker_info()
 
 
+@router.get("/ai/check")
+def ai_check(user: User = Depends(current_user)):
+    """Are the AI keys valid, and how much free quota is left today? (spends no chat requests)"""
+    return {"provider": ai.provider(), "keys": ai.check_keys()}
+
+
 @router.post("/projects/{project_id}/runs/preview")
 def preview_run(project_id: int, body: RunIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
     project = get_project(db, user, project_id)
