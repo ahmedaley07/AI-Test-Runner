@@ -421,19 +421,40 @@ async def _get_plan(case, snap, base_url, live) -> dict:
     key = (case.id, h)
     if key in _RULE_PLANS:
         return _RULE_PLANS[key]
+    shared = await asyncio.to_thread(_shared_plan, base_url, h)   # same text already read elsewhere
+    if shared:
+        await asyncio.to_thread(_save_plan, case.id, h, shared)
+        case.ai_plan = {"hash": h, "plan": shared}
+        return shared
     if live.get("current") and ai.enabled():
         live["current"]["step"] = "AI is reading the steps"
         live.push(force=True)
     plan = await asyncio.to_thread(plan_case, case, snap, base_url)
     if plan["source"] == "ai":
-        with SessionLocal() as s2:
-            s2.execute(update(models.TestCase).where(models.TestCase.id == case.id)
-                       .values(ai_plan={"hash": h, "plan": plan}))
-            s2.commit()
+        await asyncio.to_thread(_save_plan, case.id, h, plan)
         case.ai_plan = {"hash": h, "plan": plan}
     else:
         _RULE_PLANS[key] = plan
     return plan
+
+
+def _save_plan(case_pk: int, h: str, plan: dict):
+    with SessionLocal() as s2:
+        s2.execute(update(models.TestCase).where(models.TestCase.id == case_pk)
+                   .values(ai_plan={"hash": h, "plan": plan}))
+        s2.commit()
+
+
+def _shared_plan(base_url: str, h: str) -> dict | None:
+    """An AI plan saved on any test case with identical text for the same site."""
+    from sqlalchemy import select
+    with SessionLocal() as s2:
+        rows = s2.execute(select(models.TestCase.ai_plan).join(models.Project)
+                          .where(models.Project.url == base_url, models.TestCase.ai_plan.is_not(None))).all()
+    for (p,) in rows:
+        if isinstance(p, dict) and p.get("hash") == h and p.get("plan"):
+            return p["plan"]
+    return None
 
 
 def verdict_from_checks(checks: list[dict], obs: dict) -> dict:
