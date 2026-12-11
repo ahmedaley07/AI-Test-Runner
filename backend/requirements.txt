@@ -1,0 +1,15 @@
+fastapi>=0.115
+uvicorn[standard]>=0.30
+SQLAlchemy>=2.0
+pydantic>=2.7
+email-validator>=2.1
+python-multipart>=0.0.9
+PyJWT>=2.8
+python-dotenv>=1.0
+anthropic>=0.40
+playwright>=1.45
+httpx>=0.27
+openpyxl>=3.1
+reportlab>=4.0
+# PostgreSQL instead of SQLite: pip install psycopg2-binary and set DATABASE_URL
+pytest>=8.0

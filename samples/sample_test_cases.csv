@@ -1,0 +1,11 @@
+ID,Scenario,Steps,Expected result,Type,Priority
+TC-01,Valid login,"Enter correct email and password, click Login",Dashboard opens,Functional,High
+TC-02,Invalid login,"Enter a wrong password, click Login","Error message shown, no login",Functional,High
+TC-03,Empty form,"Leave all fields empty, click Submit",Required-field messages shown,Functional,Medium
+TC-04,Login lock,Enter a wrong password 5 times,Account locked message,Security,High
+TC-05,SQL injection,Type ' OR 1=1 -- in the login field,"Login fails, no error details shown",Security,High
+TC-06,Script text,Type a script tag in a text field and submit,"Text is cleaned, no script runs",Security,High
+TC-07,URL tampering,Change the ID in a private page URL,Access denied (403) or redirect,Security,High
+TC-08,Page load time,Open the home page and measure load time,Loads in under 3 seconds,Performance,Medium
+TC-09,Load 100 users,Send 100 users to the login page for 2 minutes,"Average response under 3 s, errors under 1%",Performance,High
+TC-10,Mobile view,Open the site at 360 px width,Menu and buttons fully visible,UI,Medium
